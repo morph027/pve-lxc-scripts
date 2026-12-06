@@ -1,6 +1,86 @@
 #!/bin/bash
 
-mapfile -t containers < <(pct list | grep running | awk '{print $1}')
+excludes=()
+
+usage() {
+	cat <<-EOF
+	Usage: ${0##*/} [-x|--exclude <id|name>[,...]]...
+
+	Update software on all running containers using lxc-exec.
+
+	Options:
+	  -x, --exclude <id|name>  skip container by VMID or name (repeatable, comma-separated)
+	  -h, --help               show this help
+	EOF
+}
+
+missing_value() {
+	echo "${0##*/}: option '${1}' requires a value" >&2
+	exit 1
+}
+
+add_exclude() {
+	local IFS=',' v
+	local -a values
+	read -r -a values <<< "${1}"
+	for v in "${values[@]}"; do
+		v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+		[ -n "${v}" ] && excludes+=("${v}")
+	done
+}
+
+is_excluded() {
+	local exclude
+	for exclude in "${excludes[@]}"; do
+		if [ "${exclude}" = "${1}" ] || [ "${exclude}" = "${2}" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+while [ $# -gt 0 ]; do
+	case "${1}" in
+		-x|--exclude)
+			{ [ $# -lt 2 ] || [ -z "${2}" ]; } && missing_value "${1}"
+			add_exclude "${2}"
+			shift 2
+			;;
+		--exclude=*)
+			[ -z "${1#*=}" ] && missing_value "--exclude"
+			add_exclude "${1#*=}"
+			shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			echo "${0##*/}: unknown option or argument '${1}'" >&2
+			usage >&2
+			exit 1
+			;;
+	esac
+done
+
+mapfile -t containers < <(pct list | awk 'NR>1 && $2=="running" {print $1}')
+
+# resolve names once from the main section of the PVE config (stop at first [snapshot])
+names=()
+for container in "${containers[@]}"; do
+	names+=("$(awk '/^\[/ {exit} /^hostname:/ {print $2; exit}' "/etc/pve/lxc/${container}.conf" 2>/dev/null)")
+done
+
+for exclude in "${excludes[@]}"; do
+	matched=0
+	for i in "${!containers[@]}"; do
+		if [ "${exclude}" = "${containers[i]}" ] || [ "${exclude}" = "${names[i]}" ]; then
+			matched=1
+			break
+		fi
+	done
+	[ "${matched}" -eq 0 ] && echo "${0##*/}: warning: exclude '${exclude}' matches no running container" >&2
+done
 
 apt_update() {
 	lxc-exec "${container}" "apt-get update"
@@ -17,7 +97,9 @@ apk_update() {
 	lxc-exec "${container}" "apk upgrade"
 }
 
-for container in "${containers[@]}"; do
+for i in "${!containers[@]}"; do
+	container="${containers[i]}"
+	is_excluded "${container}" "${names[i]}" && continue
 	lxc-exec "${container}" "which apt-get >/dev/null" && apt_update
 	lxc-exec "${container}" "which yum >/dev/null" && yum_update
 	lxc-exec "${container}" "which apk >/dev/null" && apk_update
